@@ -233,8 +233,9 @@ legend{font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.
   animation:slideUp .2s ease;border-left:4px solid var(--gold);
 }
 .toast.err{border-left-color:var(--error)}
-.favorite{color:var(--gold);cursor:pointer}
-.favorite-off{color:var(--border);cursor:pointer}
+.star{background:none;border:0;font-size:1.5rem;line-height:1;padding:4px 6px;color:var(--muted)}
+.star.on{color:var(--gold)}
+.lookup textarea{width:100%;margin-top:8px;padding:9px 12px;border:1px dashed var(--border);border-radius:9px;background:var(--panel-alt);color:var(--text);font-size:.85rem;resize:vertical}
 .chart-bars{display:flex;flex-direction:column;gap:12px;padding:18px}
 .chart-row{display:flex;align-items:center;gap:12px}
 .chart-row .cl{width:170px;font-size:.8rem;color:var(--muted);flex-shrink:0}
@@ -283,6 +284,8 @@ legend{font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.
 .thumb-ph{box-sizing:border-box;line-height:1;border:0;font-family:Marcellus,Georgia,serif;color:#3b2a0c;background:radial-gradient(circle at 35% 30%,#fbe9ad,#c29a45 55%,#7d5c1f);box-shadow:inset 0 0 0 2px #ffffff55;-webkit-print-color-adjust:exact;print-color-adjust:exact}
 .thumb-ph.argento{background:radial-gradient(circle at 35% 30%,#fff,#b9c0c3 55%,#6d767a)}.thumb-ph.rame{background:radial-gradient(circle at 35% 30%,#f6c3a0,#b56a44 55%,#6b3720)}
 .thumb-ph.carta{border-radius:4px;color:#1d3a2a;background:linear-gradient(135deg,#e3efd9,#a9c4a0 60%,#6f8f70)}
+.thumb-frame img,.img-box img{cursor:zoom-in}.lightbox{position:fixed;inset:0;z-index:300;background:rgba(0,0,0,.85);display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}.lightbox img{max-width:min(92vw,700px);max-height:88vh;width:auto;height:auto;border-radius:10px}.lightbox img:not(:only-child){max-width:min(92vw,46vw + 120px);max-height:80vh}
+.lookup{margin-bottom:12px}.lookup-out{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.lookup-out p{width:100%;margin:0;font-size:.85rem;color:var(--muted)}
 </style>
 <style id="print-style">
 @media print{
@@ -314,7 +317,7 @@ legend{font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.
       <div class="sub">Il tuo medagliere digitale</div>
     </div>
     <nav class="nav" id="nav"></nav>
-    <div class="sidebar-foot">v1.4 · Dati salvati localmente</div>
+    <div class="sidebar-foot">v1.7 · Dati salvati localmente</div>
   </aside>
   <div class="mobile-overlay" id="mobileOverlay"></div>
   <div class="main">
@@ -352,14 +355,7 @@ const EMPTY_ITEM = {
   // economico
   buyPrice:"", buyDate:"", provenance:"", seller:"", estValue:"", salePrice:"", saleDate:"", econNotes:""
 };
-let DB = { coins:[], banknotes:[], categories:[] };
-try{ DB = JSON.parse(localStorage.getItem(LS_KEY)) || DB; }catch(e){}
-DB.coins = DB.coins || [];
-DB.banknotes = DB.banknotes || [];
-DB.categories = DB.categories || [];
-DB.reminders = DB.reminders || [];
-// Compatibilità: riconosce come venduti i record delle versioni precedenti.
-[...DB.coins,...DB.banknotes].forEach(it=>{ if(!it.status) it.status = (parseFloat(String(it.salePrice ?? "").replace(",", ".")) > 0 && it.saleDate) ? "sold" : "owned"; });
+let DB = { coins:[], banknotes:[], categories:[], valuations:[], reminders:[] };
 
 let state = { view:"dashboard", filters:{}, sort:{key:null,dir:1} };
 const $ = s=>document.querySelector(s);
@@ -370,12 +366,112 @@ const fmt = n=> isFinite(n)&&n!==null&&n!=="" ? Number(n).toLocaleString("it-IT"
 const num = v=>{const n=parseFloat(String(v).replace(",","."));return isFinite(n)?n:0;};
 const escRe = s=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
 
+/* ---------- ARCHIVIAZIONE (IndexedDB) ----------
+   localStorage accetta solo pochi MB: con le foto si riempie presto.
+   IndexedDB usa lo spazio su disco concesso dal browser. */
+const IDB_NAME="numismatica_collection_db", IDB_FLAG="numismatica_idb", STORES=["coins","banknotes"];
+let idb=null, storageMode="blocked", pending=0, saveFailed=false;
+let saved={coins:new Map(), banknotes:new Map()};
+let queue=Promise.resolve(true);
+
+function normalize(data){
+  const seen=new Set();
+  const list=a=>(Array.isArray(a)?a:[]).filter(Boolean).map(it=>{
+    let id=it.id?String(it.id):uid();
+    while(seen.has(id)) id=uid();
+    seen.add(id);
+    // Compatibilità: riconosce come venduti i record delle versioni precedenti.
+    const status=it.status||((num(it.salePrice)>0 && it.saleDate)?"sold":"owned");
+    return {...it,id,status};
+  });
+  return {coins:list(data.coins), banknotes:list(data.banknotes), categories:data.categories||[], valuations:data.valuations||[], reminders:data.reminders||[]};
+}
+function openIdb(){
+  return new Promise((res,rej)=>{
+    const r=indexedDB.open(IDB_NAME,1);
+    r.onupgradeneeded=()=>{ STORES.forEach(n=>r.result.createObjectStore(n,{keyPath:"id"})); r.result.createObjectStore("meta"); };
+    r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error);
+  });
+}
+function readIdb(){
+  return new Promise((res,rej)=>{
+    const t=idb.transaction([...STORES,"meta"],"readonly");
+    const c=t.objectStore("coins").getAll(), b=t.objectStore("banknotes").getAll(), m=t.objectStore("meta").get("meta");
+    t.oncomplete=()=>res({coins:c.result, banknotes:b.result, meta:m.result});
+    t.onabort=()=>rej(t.error);
+  });
+}
+const sameItem=(a,b)=>Object.keys(a).length===Object.keys(b).length && Object.keys(a).every(k=>a[k]===b[k]);
+// Scrive solo le schede nuove o modificate, in un'unica transazione (tutto o niente).
+function writeIdb(){
+  return new Promise((res,rej)=>{
+    const t=idb.transaction([...STORES,"meta"],"readwrite"), next={};
+    t.oncomplete=()=>{ saved=next; res(true); };
+    t.onabort=()=>rej(t.error);
+    try{
+      STORES.forEach(n=>{
+        const store=t.objectStore(n), prev=saved[n], cur=new Map();
+        DB[n].forEach(it=>{ const old=prev.get(it.id); if(!old||!sameItem(old,it)) store.put(it); cur.set(it.id,{...it}); });
+        prev.forEach((_,id)=>{ if(!cur.has(id)) store.delete(id); });
+        next[n]=cur;
+      });
+      t.objectStore("meta").put({categories:DB.categories, reminders:DB.reminders, valuations:DB.valuations||[]},"meta");
+    }catch(e){ try{t.abort()}catch(_){} rej(e); }
+  });
+}
+function saveError(e){
+  console.error(e); saveFailed=true;
+  setTimeout(()=>alert(tr("Salvataggio non riuscito. Esporta subito un backup JSON prima di chiudere la pagina.")+(e&&e.name?" ("+e.name+")":"")),50);
+  return false;
+}
 function save(){
-  try{ localStorage.setItem(LS_KEY, JSON.stringify(DB)); return true; }
-  catch(e){ setTimeout(()=>toast("Salvataggio non riuscito: spazio esaurito. Esporta subito un backup.",true),50); return false; }
+  if(storageMode==="ls"){
+    try{ localStorage.setItem(LS_KEY, JSON.stringify(DB)); saveFailed=false; return Promise.resolve(true); }
+    catch(e){ return Promise.resolve(saveError(e)); }
+  }
+  if(storageMode!=="idb") return Promise.resolve(saveError());
+  pending++;
+  queue=queue.then(writeIdb).then(()=>{ saveFailed=false; return true; }, saveError).finally(()=>pending--);
+  return queue;
 }
 function saveAndRender(){
   save(); render();
+}
+window.addEventListener("beforeunload",e=>{ if(pending>0||saveFailed){ e.preventDefault(); e.returnValue=""; } });
+
+async function loadData(){
+  const flag=(()=>{try{return localStorage.getItem(IDB_FLAG)}catch(e){return null}})();
+  const readOld=()=>{ const raw=localStorage.getItem(LS_KEY); return raw?normalize(JSON.parse(raw)):null; };
+  try{
+    idb=await openIdb();
+    idb.onversionchange=()=>idb.close();
+    const data=await readIdb();
+    if(data.meta){
+      DB=normalize({...data.meta, coins:data.coins, banknotes:data.banknotes});
+      STORES.forEach(n=>saved[n]=new Map(DB[n].map(it=>[it.id,{...it}])));
+      storageMode="idb";
+    }else{
+      // Primo avvio: trasferisce i dati già presenti. La vecchia copia resta intatta.
+      const old=readOld();
+      DB=old||seedData();
+      storageMode="idb";
+      await writeIdb();
+    }
+    try{ localStorage.setItem(IDB_FLAG,"1"); }catch(e){}
+    navigator.storage?.persist?.().catch(()=>{});
+  }catch(err){
+    console.error(err);
+    if(!flag){ DB=readOld()||seedData(); storageMode="ls"; }
+    else{ storageMode="blocked"; alert(tr("Impossibile aprire l'archivio. Chiudi le altre schede dell'app e ricarica la pagina.")); }
+  }
+  try{ localStorage.removeItem("numismatica_numista_key"); }catch(e){}
+}
+async function showUsedSpace(){
+  const el=$("#usedSpace"); if(!el) return;
+  try{
+    const e=await navigator.storage.estimate(), mb=v=>v>=1073741824?(v/1073741824).toFixed(1)+" GB":(v/1048576).toFixed(1)+" MB";
+    el.textContent=mb(e.usage)+" / "+mb(e.quota);
+  }catch(err){ el.textContent="—"; }
 }
 
 /* ---------- THEME ---------- */
@@ -615,6 +711,7 @@ function renderArchive(type){
     : `<div class="table-wrap"><table>
       <thead><tr>
         <th><input type="checkbox" onclick="toggleAll('${type}',this.checked)" title="Seleziona tutti"></th>
+        <th title="Preferiti">★</th>
         <th></th>
         ${cols.filter(c=>c[0]).map(([k,l])=>`<th class="sortable ${state.sort.key===k?(state.sort.dir>0?"sort-asc":"sort-desc"):""}" onclick="setSort('${type}','${k}')">${l}</th>`).join("")}
         <th>Stato</th><th style="text-align:right">Azioni</th>
@@ -623,6 +720,7 @@ function renderArchive(type){
         const sold = isSold(it);
         return `<tr>
           <td><input type="checkbox" data-sel="${it.id}" ${sel.includes(it.id)?"checked":""} onchange="toggleSel('${type}','${it.id}',this.checked)"></td>
+          <td><button type="button" class="star ${it.favorite?"on":""}" aria-pressed="${!!it.favorite}" title="${it.favorite?"Rimuovi dai preferiti":"Aggiungi ai preferiti"}" onclick="toggleFav('${type}','${it.id}')">${it.favorite?"★":"☆"}</button></td>
           <td style="width:70px;min-width:70px">${thumbHtml(it,52)}</td>
           ${cols.filter(c=>c[0]).map(([k])=>{
             if(k==="estValue") return `<td style="font-weight:600">${fmt(num(it.estValue)*Math.max(1,parseInt(it.quantity)||1))}</td>`;
@@ -677,6 +775,12 @@ function toggleFav(type,id){
   const it = collectionFor(type).find(i=>i.id===id);
   if(it){ it.favorite=!it.favorite; saveAndRender(); }
 }
+function toggleFormFav(btn){
+  const input=$("#itemForm").elements.favorite, on=!input.value;
+  input.value=on?"1":"";
+  btn.classList.toggle("on",on); btn.textContent=on?"★":"☆";
+  btn.setAttribute("aria-pressed",on); btn.title=tr(on?"Rimuovi dai preferiti":"Aggiungi ai preferiti");
+}
 function deleteItem(type,id){
   const it = collectionFor(type).find(i=>i.id===id);
   if(!it) return;
@@ -697,9 +801,10 @@ function openEdit(type,id){
   modal.className="modal-overlay";
   modal.innerHTML = `<div class="modal"><div class="modal-header">
       <h3>${isEdit?"Modifica":"Nuova"} ${isCoin?"moneta":"banconota"}</h3>
+      <span style="margin-left:auto;margin-right:8px"><button type="button" class="star ${it.favorite?"on":""}" aria-pressed="${!!it.favorite}" title="${it.favorite?"Rimuovi dai preferiti":"Aggiungi ai preferiti"}" onclick="toggleFormFav(this)">${it.favorite?"★":"☆"}</button></span>
       <button class="icon-btn" onclick="closeModal(this)">✕</button>
     </div>
-    <div class="modal-body"><form id="itemForm" onsubmit="return false">
+    <div class="modal-body"><form id="itemForm" onsubmit="return false"><input type="hidden" name="favorite" value="${it.favorite?"1":""}">
       <fieldset><legend>Dati principali</legend><div class="form-grid">
         <div class="field"><label>Paese di emissione *</label><input name="country" required value="${esc(it.country)}"></div>
         <div class="field"><label>Valore nominale *</label><input name="nominal" required placeholder="es. 2 Euro, 100 Lire" value="${esc(it.nominal)}"></div>
@@ -712,7 +817,7 @@ function openEdit(type,id){
           <div style="display:flex;gap:6px;align-items:center"><select name="category" style="flex:1"><option value="">Nessuna categoria</option>${DB.categories.map(c=>`<option value="${esc(c)}" ${it.category===c?"selected":""}>${esc(c)}</option>`).join("")}</select><button type="button" class="btn btn-sm" onclick="openCategoryManager()">+</button></div></div>
       </div></fieldset>
 
-      <fieldset><legend>Caratteristiche tecniche</legend><div class="form-grid">
+      <fieldset><legend>Caratteristiche tecniche</legend><div class="lookup"><button type="button" class="btn btn-sm" onclick="lookup(this,'${type}',false)">🔍 Cerca dati online</button></div><div class="form-grid">
       ${isCoin ? `
         <div class="field"><label>Materiale</label><input name="material" placeholder="es. Oro 900, Acciaio" value="${esc(it.material)}"></div>
         <div class="field"><label>Peso (g)</label><input name="weight" type="number" step="0.01" value="${esc(it.weight)}"></div>
@@ -740,7 +845,7 @@ function openEdit(type,id){
         </div>
       </fieldset>
 
-      <fieldset><legend>Parte economica <span style="font-weight:400;color:var(--muted);text-transform:none">(facoltativa)</span></legend>
+      <fieldset><legend>Parte economica <span style="font-weight:400;color:var(--muted);text-transform:none">(facoltativa)</span></legend><div class="lookup"><button type="button" class="btn btn-sm" onclick="lookup(this,'${type}',true)">🔍 Cerca valore stimato</button></div>
         <button type="button" class="econ-toggle" onclick="toggleEcon(this)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5l8 7-8 7V5z"/></svg> Dati di acquisto, stima e vendita</button>
         <div class="econ-body" style="display:none">
           <div class="form-grid">
@@ -779,7 +884,6 @@ function imgField(value,name,label,shape){
 }
 function pickImg(input,name){
   const file = input.files[0]; if(!file) return;
-  if(file.size > 8*1024*1024){ toast("Immagine troppo grande (max 8 MB)",true); return; }
   const reader = new FileReader();
   reader.onload = e=>{
     // downscale to max 1200px side for compact storage
@@ -838,6 +942,7 @@ function saveItem(btn,type,id){
     else obj[k]=typeof v==="string"?v.trim():v;
   });
   obj.type = type;
+  obj.favorite = !!obj.favorite;
   const old = isEdit ? arr[idx] : {};
   if((obj.salePrice||"")!==(old.salePrice||"") || (obj.saleDate||"")!==(old.saleDate||"")) obj.status = (obj.salePrice||obj.saleDate) ? "sold" : "owned";
   if(!obj.status) obj.status = (num(obj.salePrice)>0 && obj.saleDate) ? "sold" : "owned";
@@ -965,7 +1070,6 @@ function printList(type,mode){
 /* ---------- BACKUP ---------- */
 function renderBackup(){
   const items = allItems();
-  const usedBytes = new Blob([localStorage.getItem(LS_KEY)||""]).size;
   return `
   <div class="section-head"><h2>Backup e dati</h2></div>
   <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(290px,1fr))">
@@ -976,7 +1080,7 @@ function renderBackup(){
         <span class="pill">Monete <b>${DB.coins.length}</b></span>
         <span class="pill">Banconote <b>${DB.banknotes.length}</b></span>
         <span class="pill">Categorie <b>${DB.categories.length}</b></span>
-        <span class="pill">Spazio usato <b>${(usedBytes/1024).toFixed(0)} KB</b></span>
+        <span class="pill">Spazio usato <b id="usedSpace">…</b></span>
       </div>
     </div>
     <div class="card" style="padding:22px">
@@ -1030,12 +1134,19 @@ function renderSettings(){
 }
 function download(name, content, mime){
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([content],{type:mime}));
+  a.href = URL.createObjectURL(new Blob([].concat(content),{type:mime}));
   a.download = name; a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href),4000);
 }
 function exportJson(){
-  download(`numismatica-backup-${new Date().toISOString().slice(0,10)}.json`, JSON.stringify(DB,null,2), "application/json");
+  const parts=["{"];
+  Object.entries(DB).forEach(([k,list],i)=>{
+    parts.push((i?",":"")+JSON.stringify(k)+":[");
+    list.forEach((it,j)=>parts.push((j?",\n":"\n")+JSON.stringify(it)));
+    parts.push("\n]");
+  });
+  parts.push("}");
+  download(`numismatica-backup-${new Date().toISOString().slice(0,10)}.json`, parts, "application/json");
   toast("Backup esportato");
 }
 
@@ -1048,8 +1159,8 @@ function importJson(input){
       if(data && Array.isArray(data.monete)) data = fromOld(data);
       if(!data || !Array.isArray(data.coins) || !Array.isArray(data.banknotes)) throw new Error("formato");
       openConfirm("Ripristinare il backup?",`I dati attuali (${DB.coins.length+DB.banknotes.length} voci) saranno sostituiti da quelli del file.`,()=>{
-        DB = { coins:data.coins, banknotes:data.banknotes, categories:data.categories||[], valuations:data.valuations||[], reminders:data.reminders||[] };
-        saveAndRender(); toast("Backup ripristinato con successo");
+        DB = normalize(data);
+        render(); save().then(ok=>{ if(ok) toast("Backup ripristinato con successo"); });
       });
     }catch(err){ toast("File non valido: assicurati di usare un backup di questa app",true); }
   };
@@ -1133,7 +1244,7 @@ function delCategory(i){
 }
 function resetAll(){
   openConfirm("Cancellare tutto?","Tutte le monete, banconote e impostazioni saranno eliminate definitivamente.",()=>{
-    localStorage.removeItem(LS_KEY);
+    try{ localStorage.removeItem(LS_KEY); }catch(e){}
     DB = { coins:[], banknotes:[], categories:[], valuations:[], reminders:[] };
     saveAndRender(); toast("Dati cancellati");
   });
@@ -1158,7 +1269,21 @@ function openConfirm(title,sub,onOk){
 const LANGS={it:"Italiano",en:"English",es:"Español",fr:"Français",de:"Deutsch",pt:"Português",zh:"中文"};
 let LANG="it"; try{ if(LANGS[localStorage.getItem("numismatica_lang")]) LANG=localStorage.getItem("numismatica_lang"); }catch(e){}
 const DICT={};
-`Monete|Coins|Monedas|Pièces|Münzen|Moedas|硬币
+`Aggiungi ai preferiti|Add to favourites|Añadir a favoritos|Ajouter aux favoris|Zu Favoriten hinzufügen|Adicionar aos favoritos|加入收藏夹
+Rimuovi dai preferiti|Remove from favourites|Quitar de favoritos|Retirer des favoris|Aus Favoriten entfernen|Remover dos favoritos|移出收藏夹
+Cerca su uCoin|Search on uCoin|Buscar en uCoin|Chercher sur uCoin|Auf uCoin suchen|Procurar no uCoin|在 uCoin 搜索
+Cerca su Google|Search on Google|Buscar en Google|Chercher sur Google|Auf Google suchen|Procurar no Google|在 Google 搜索
+Apri la pagina del pezzo, seleziona tutto (Ctrl+A), copia (Ctrl+C) e incolla qui sotto.|Open the item page, select all (Ctrl+A), copy (Ctrl+C) and paste below.|Abre la página, selecciona todo (Ctrl+A), copia (Ctrl+C) y pega abajo.|Ouvrez la page, sélectionnez tout (Ctrl+A), copiez (Ctrl+C) et collez ci-dessous.|Seite öffnen, alles markieren (Strg+A), kopieren (Strg+C) und unten einfügen.|Abra a página, selecione tudo (Ctrl+A), copie (Ctrl+C) e cole abaixo.|打开藏品页面，全选 (Ctrl+A)、复制 (Ctrl+C)，然后粘贴到下方。
+Incolla qui il testo della pagina|Paste the page text here|Pega aquí el texto de la página|Collez ici le texte de la page|Seitentext hier einfügen|Cole aqui o texto da página|在此粘贴页面文字
+Dati inseriti (controllali prima di salvare):|Data filled in (check before saving):|Datos insertados (revísalos):|Données saisies (à vérifier) :|Eingetragen (bitte prüfen):|Dados inseridos (confira):|已填入（保存前请核对）：
+Campi già compilati, non modificati:|Fields already filled, unchanged:|Campos ya rellenos, sin cambios:|Champs déjà remplis, inchangés :|Bereits ausgefüllt, unverändert:|Campos já preenchidos, mantidos:|已有内容，未修改：
+Nessun dato riconosciuto nel testo incollato.|No data recognised in the pasted text.|No se reconocen datos en el texto.|Aucune donnée reconnue.|Keine Daten erkannt.|Nenhum dado reconhecido.|未识别到数据。
+Nessun prezzo in euro trovato nel testo incollato.|No euro price found in the pasted text.|No hay precios en euros en el texto.|Aucun prix en euros trouvé.|Kein Europreis gefunden.|Nenhum preço em euros encontrado.|未找到欧元价格。
+Scegli il prezzo da usare come valore stimato:|Choose the price to use as estimated value:|Elige el precio como valor estimado:|Choisissez le prix à retenir :|Preis als Schätzwert wählen:|Escolha o preço como valor estimado:|选择作为估值的价格：
+Valore inserito|Value filled in|Valor insertado|Valeur saisie|Wert eingetragen|Valor inserido|已填入估值
+Salvataggio non riuscito. Esporta subito un backup JSON prima di chiudere la pagina.|Not saved. Export a JSON backup before closing the page.|No guardado. Exporta una copia JSON antes de cerrar.|Non enregistré. Exportez une sauvegarde JSON avant de fermer.|Nicht gespeichert. Vor dem Schließen JSON exportieren.|Não salvo. Exporte um JSON antes de fechar.|保存失败。关闭页面前请导出 JSON 备份。
+Impossibile aprire l'archivio. Chiudi le altre schede dell'app e ricarica la pagina.|Cannot open the archive. Close other tabs of the app and reload.|No se puede abrir el archivo. Cierra otras pestañas y recarga.|Impossible d’ouvrir l’archive. Fermez les autres onglets et rechargez.|Archiv lässt sich nicht öffnen. Andere Tabs schließen und neu laden.|Não foi possível abrir o arquivo. Feche outras abas e recarregue.|无法打开档案。请关闭其他标签页并刷新。
+Monete|Coins|Monedas|Pièces|Münzen|Moedas|硬币
 Banconote|Banknotes|Billetes|Billets|Banknoten|Cédulas|纸币
 Moneta|Coin|Moneda|Pièce|Münze|Moeda|硬币
 Banconota|Banknote|Billete|Billet|Banknote|Cédula|纸币
@@ -1169,7 +1294,7 @@ Impostazioni|Settings|Ajustes|Paramètres|Einstellungen|Configurações|设置
 Archivio monete|Coin archive|Archivo de monedas|Archive des pièces|Münzarchiv|Arquivo de moedas|硬币档案
 Archivio banconote|Banknote archive|Archivo de billetes|Archive des billets|Banknotenarchiv|Arquivo de cédulas|纸币档案
 Il tuo medagliere digitale|Your digital coin cabinet|Tu monetario digital|Votre médaillier numérique|Dein digitales Münzkabinett|Seu medalheiro digital|您的数字钱币柜
-v1.4 · Dati salvati localmente|v1.4 · Data saved locally|v1.4 · Datos locales|v1.4 · Données locales|v1.4 · Lokal gespeichert|v1.4 · Dados locais|v1.4 · 数据保存在本机
+v1.7 · Dati salvati localmente|v1.7 · Data saved locally|v1.7 · Datos locales|v1.7 · Données locales|v1.7 · Lokal gespeichert|v1.7 · Dados locais|v1.7 · 数据保存在本机
 Tema chiaro/scuro|Light/dark theme|Tema claro/oscuro|Thème clair/sombre|Hell/Dunkel|Tema claro/escuro|浅色/深色
 Monete possedute|Coins owned|Monedas en propiedad|Pièces détenues|Münzen im Bestand|Moedas possuídas|持有硬币
 Banconote possedute|Banknotes owned|Billetes en propiedad|Billets détenus|Banknoten im Bestand|Cédulas possuídas|持有纸币
@@ -1371,7 +1496,11 @@ R2 - Molto rara|R2 - Very rare|R2 - Muy rara|R2 - Très rare|R2 - Sehr selten|R2
 R3 - Eccezionale|R3 - Exceptional|R3 - Excepcional|R3 - Exceptionnelle|R3 - Außergewöhnlich|R3 - Excepcional|R3 - 珍稀
 R4 - Estremamente rara|R4 - Extremely rare|R4 - Extremadamente rara|R4 - Extrêmement rare|R4 - Extrem selten|R4 - Extremamente rara|R4 - 极稀有
 R5 - Solo alcuni esemplari|R5 - Only a few known|R5 - Solo unos ejemplares|R5 - Quelques exemplaires|R5 - Nur wenige Exemplare|R5 - Poucos exemplares|R5 - 仅存数枚
-U - Unica|U - Unique|U - Única|U - Unique|U - Unikat|U - Única|U - 孤品`.split("\n").forEach(r=>{const a=r.split("|");DICT[a[0]]=a.slice(1);});
+U - Unica|U - Unique|U - Única|U - Unique|U - Unikat|U - Única|U - 孤品
+Cerca dati online|Find data online|Buscar datos en línea|Chercher en ligne|Daten online suchen|Buscar dados online|在线查询
+Cerca valore stimato|Find estimated value|Buscar valor estimado|Chercher la valeur|Schätzwert suchen|Buscar valor estimado|查询估值
+Ricerca dati online|Online data search|Búsqueda en línea|Recherche en ligne|Online-Suche|Busca online|在线查询
+Inserire i dati principali per la ricerca (paese e valore nominale).|Enter the main data first (country and face value).|Introduce los datos principales (país y valor).|Saisissez les données principales (pays et valeur).|Zuerst Hauptdaten eingeben (Land und Nennwert).|Informe os dados principais (país e valor).|请先输入基本信息（国家和面值）。`.split("\n").forEach(r=>{const a=r.split("|");DICT[a[0]]=a.slice(1);});
 function tr(s){
   if(LANG==="it") return s;
   const i=Object.keys(LANGS).indexOf(LANG)-1, k=s.trim().replace(/\s+/g," ");
@@ -1431,6 +1560,90 @@ function fromOld(d){
   return {coins:(d.monete||[]).map(m=>conv(m,"coin")), banknotes:(d.banconote||[]).map(m=>conv(m,"banknote")), categories:[...new Set([...(d.collezioni||[]),...[...(d.monete||[])].map(m=>m.categoria).filter(Boolean)])], reminders:d.note||[]};
 }
 
+/* ---------- INGRANDIMENTO FOTO ---------- */
+document.addEventListener("click",e=>{
+  const img=e.target.closest(".thumb-frame img, .img-box img"); if(!img) return;
+  e.preventDefault(); e.stopPropagation();
+  const src=img.getAttribute("src"), it=[...DB.coins,...DB.banknotes].find(x=>x.photoFront===src||x.photoBack===src);
+  const list=[img.closest(".thumb-frame")&&it&&it.photoFront?it.photoFront:src];
+  const o=document.createElement("div"); o.className="lightbox"; o.title="Chiudi";
+  list.forEach(s=>{const i=new Image(); i.src=s; o.appendChild(i);});
+  o.onclick=()=>o.remove(); document.body.appendChild(o);
+},true);
+document.addEventListener("keydown",e=>{ if(e.key==="Escape") $(".lightbox")?.remove(); });
+
+/* ---------- RICERCA DATI ONLINE (senza chiavi) ----------
+   I siti non permettono a questa pagina di leggerli in automatico:
+   si apre la ricerca, si copia la pagina e l'app estrae i dati. */
+function lookup(btn,type,eco){
+  const f=$("#itemForm").elements, v=n=>(f[n]?.value||"").trim();
+  let box=btn.parentElement.querySelector(".lookup-out");
+  if(!box){ box=document.createElement("div"); box.className="lookup-out"; btn.parentElement.appendChild(box); }
+  box.innerHTML="";
+  if(!v("country")||!v("nominal")){ say(box,"Inserire i dati principali per la ricerca (paese e valore nominale)."); return; }
+  const q=[type==="coin"?"moneta":"banconota",v("nominal"),v("country"),v("year")].filter(Boolean).join(" ");
+  const g=t=>"https://www.google.com/search?q="+encodeURIComponent(t);
+  [["Cerca su uCoin",g("site:"+(type==="coin"?"it.ucoin.net":"ucoin.net")+" "+q)],["Cerca su Google",g(q+(eco?" valore":" caratteristiche"))]].forEach(([t,u])=>{
+    const a=document.createElement("a"); a.className="btn btn-sm"; a.textContent=t; a.href=u; a.target="_blank"; a.rel="noopener"; box.appendChild(a); });
+  say(box,"Apri la pagina del pezzo, seleziona tutto (Ctrl+A), copia (Ctrl+C) e incolla qui sotto.");
+  const ta=document.createElement("textarea"); ta.rows=3; ta.placeholder="Incolla qui il testo della pagina"; box.appendChild(ta);
+  const out=document.createElement("div"); out.className="lookup-out"; box.appendChild(out);
+  ta.addEventListener("input",()=>{ out.innerHTML=""; if(ta.value.trim()) (eco?pasteValue:pasteData)(out,ta.value,type); });
+}
+function say(box,text){ const p=document.createElement("p"); p.textContent=text; box.appendChild(p); }
+const NUMBER="(\\d+(?:[.,]\\d+)?)";
+function findNumber(text,label){
+  const m=text.match(new RegExp("(?:^|\\n)[ \\t]*(?:"+label+")[ \\t]*(?:\\([a-z]+\\))?[ \\t]*:?\\s*"+NUMBER,"i"));
+  return m?m[1].replace(",","."):"";
+}
+function findText(text,label){
+  const m=text.match(new RegExp("(?:^|\\n)[ \\t]*(?:"+label+")(?:[ \\t]*:[ \\t]*|[ \\t]+|[ \\t]*\\r?\\n\\s*)([^\\r\\n\\t]+)","i"));
+  return m?m[1].trim().slice(0,80):"";
+}
+function parsePage(text,type){
+  text=text.replace(/\u00a0/g," ");
+  if(type==="coin") return {
+    material:findText(text,"Composizione|Metallo|Materiale"),
+    weight:findNumber(text,"Peso"), diameter:findNumber(text,"Diametro"), thickness:findNumber(text,"Spessore"),
+    edge:findText(text,"Tipo di bordo|Bordo|Contorno"),
+    mintage:(text.match(/(?:^|\n)[ \t]*Tiratura[ \t]*:?\s*(\d{1,3}(?:[., ]\d{3})+|\d{2,})/i)||[])[1]||""
+  };
+  const size=text.match(new RegExp("(?:^|\\n)[ \\t]*(?:Dimensioni|Dimensione|Formato)[^\\d\\n]*\\n?[^\\d\\n]*"+NUMBER+"\\s*[x×*]\\s*"+NUMBER,"i"));
+  return {
+    noteMaterial:findText(text,"Composizione|Materiale"),
+    dimensions:size?size[1]+" × "+size[2]:"",
+    series:findText(text,"Serie"), authority:findText(text,"Autorità emittente|Emittente")
+  };
+}
+const FIELD_NAMES={material:"Materiale",weight:"Peso (g)",diameter:"Diametro (mm)",thickness:"Spessore (mm)",edge:"Tipo di bordo",mintage:"Tiratura",noteMaterial:"Materiale",dimensions:"Dimensioni (mm)",series:"Serie",authority:"Autorità emittente"};
+// Riempie solo i campi vuoti: non sovrascrive mai quanto già scritto.
+function pasteData(out,text,type){
+  const done=[], kept=[];
+  Object.entries(parsePage(text,type)).forEach(([name,val])=>{
+    const el=$("#itemForm").elements[name]; if(!el||!val) return;
+    const line=tr(FIELD_NAMES[name])+": "+val;
+    if(el.value && el.value!==val) kept.push(line); else { el.value=val; done.push(line); }
+  });
+  if(done.length) say(out,tr("Dati inseriti (controllali prima di salvare):")+" "+done.join(" · "));
+  if(kept.length) say(out,tr("Campi già compilati, non modificati:")+" "+kept.join(" · "));
+  if(!done.length&&!kept.length) say(out,"Nessun dato riconosciuto nel testo incollato.");
+}
+// Prezzi in euro: ne propone l'elenco e sceglie l'utente, in base a conservazione e variante.
+function parsePrices(text){
+  const n="(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?)";
+  const re=new RegExp("(?:€|EUR)[ \\t\\u00a0]*"+n+"|"+n+"[ \\t\\u00a0]*(?:€|EUR\\b)","g");
+  const found=[...text.matchAll(re)].map(m=>{ let v=m[1]||m[2]; if(v.includes(",")||/^\d{1,3}(\.\d{3})+$/.test(v)) v=v.replace(/\./g,"").replace(",","."); return Number(v).toFixed(2); });
+  return [...new Set(found)].slice(0,12);
+}
+function pasteValue(out,text){
+  const prices=parsePrices(text);
+  if(!prices.length){ say(out,"Nessun prezzo in euro trovato nel testo incollato."); return; }
+  say(out,"Scegli il prezzo da usare come valore stimato:");
+  prices.forEach(p=>{ const b=document.createElement("button"); b.type="button"; b.className="btn btn-sm"; b.textContent=p.replace(".",",")+" €";
+    b.onclick=()=>{ $("#itemForm").elements.estValue.value=p; const body=$(".econ-body"); body.style.display=""; body.previousElementSibling.classList.add("open"); toast(tr("Valore inserito")); };
+    out.appendChild(b); });
+}
+
 /* ---------- ROUTER ---------- */
 function render(){
   const a=document.activeElement, keep=a&&a.matches(".filters input[type=search],.filters input[type=text]")?[[...$$(".filters input")].indexOf(a),a.selectionStart]:null;
@@ -1444,7 +1657,7 @@ function render(){
   else if(state.view==="coins") c.innerHTML = renderArchive("coin");
   else if(state.view==="banknotes") c.innerHTML = renderArchive("banknote");
   else if(state.view==="wealth") c.innerHTML = renderWealth();
-  else if(state.view==="backup") c.innerHTML = renderBackup();
+  else if(state.view==="backup") { c.innerHTML = renderBackup(); showUsedSpace(); }
   else if(state.view==="memo") c.innerHTML = renderMemo();
   else if(state.view==="settings") c.innerHTML = renderSettings();
   if(keep){ const el=$$(".filters input")[keep[0]]; el.focus(); el.setSelectionRange(keep[1],keep[1]); }
@@ -1452,18 +1665,19 @@ function render(){
 }
 
 /* seed example data on very first run */
-if(!localStorage.getItem(LS_KEY)){
-  DB.coins.push({...EMPTY_ITEM,
+function seedData(){
+  const d={ coins:[], banknotes:[], categories:[], valuations:[], reminders:[] };
+  d.coins.push({...EMPTY_ITEM,
     id:uid(), createdAt:new Date().toISOString(), type:"coin",
     country:"Italia", nominal:"2 Euro", year:"2004", mint:"R", material:"Rame-nichel", weight:"8.5", diameter:"25.75", thickness:"2.2", edge:"zigrinato", mintage:"84.000.000",
     grade:"SPL", rarity:"Comune", quantity:1, description:"Moneta commemorativa per il 5° anniversario dell'Unione Europea.", buyPrice:"3.50", buyDate:"2025-03-12", provenance:"Negozio", seller:"Numismatica Rossi", estValue:"5.00"
   });
-  DB.banknotes.push({...EMPTY_ITEM,
+  d.banknotes.push({...EMPTY_ITEM,
     id:uid(), createdAt:new Date().toISOString(), type:"banknote",
     country:"Italia", currency:"Lira", nominal:"1000 Lire", year:"1990", authority:"Banca d'Italia", series:"XV", serial:"AA1234567A", noteMaterial:"Carta", dimensions:"112 × 58",
     grade:"BB", rarity:"Non comune", quantity:1, description:"Banconota da 1000 lire con volto di Maria Montessori.", buyPrice:"6.00", buyDate:"2025-05-20", provenance:"Asta", estValue:"12.00"
   });
-  save();
+  return d;
 }
 
 window.setFilter=setFilter; window.setSort=setSort; window.toggleSel=toggleSel; window.toggleAll=toggleAll;
@@ -1474,7 +1688,7 @@ window.exportCsv=exportCsv; window.addCategory=addCategory; window.delCategory=d
 window.recordValuation=recordValuation; window.openConfirm=openConfirm; 
 
 document.documentElement.lang=LANG; translate(document.body);
-render();
+loadData().then(render);
 </script>
 
 
